@@ -1,0 +1,18 @@
+version: '3.9'
+
+services:
+  cortex-core:
+    build: .
+    container_name: cortex-enterprise-v2
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env.example
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
