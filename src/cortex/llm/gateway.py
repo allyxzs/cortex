@@ -1,22 +1,39 @@
 from __future__ import annotations
-import json
+
 import hashlib
-import urllib.request
-from typing import Dict, List
+import json
+from typing import Dict, List, Optional
+
+import httpx
 
 from cortex.config import settings
 from cortex.core.schemas import AgentRole, CritiqueEvaluation, SubTaskNode
+
+
+def _count_tokens(text: str) -> int:
+    """Contagem real de tokens com tiktoken quando disponível; estimativa por
+    palavras como fallback (a dependência já existia, mas nunca era usada)."""
+    try:
+        import tiktoken
+
+        return len(tiktoken.get_encoding("cl100k_base").encode(text))
+    except Exception:
+        return max(1, len(text.split()))
 
 
 class LLMGateway:
     """
     Unified LLM Gateway supporting OpenAI-compatible endpoints (OpenAI, Anthropic via proxy,
     OpenRouter, vLLM, Ollama) with automatic deterministic cognitive fallback.
+
+    2.1.0: as chamadas HTTP usam httpx.AsyncClient (não bloqueiam mais o event
+    loop, como fazia o urllib síncrono) e a contagem de tokens é real (tiktoken).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, http_client: Optional[httpx.AsyncClient] = None) -> None:
         self.semantic_cache: Dict[str, str] = {}
         self.total_tokens_consumed: int = 0
+        self._http_client = http_client
 
     def _cache_key(self, role: AgentRole, prompt: str) -> str:
         return hashlib.sha256(f"{role.value}:{prompt}".encode("utf-8")).hexdigest()
@@ -34,39 +51,42 @@ class LLMGateway:
 
         if settings.llm_api_key and not settings.llm_api_key.startswith("mock-"):
             try:
-                url = f"{settings.llm_base_url.rstrip('/')}/chat/completions"
-                payload = json.dumps(
-                    {
-                        "model": settings.llm_model_primary,
-                        "temperature": temperature,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_prompt},
-                        ],
-                    }
-                ).encode("utf-8")
-                req = urllib.request.Request(
-                    url,
-                    data=payload,
-                    headers={
-                        "Authorization": f"Bearer {settings.llm_api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
+                client = self._http_client or httpx.AsyncClient(timeout=30.0)
+                close_after = self._http_client is None
+                try:
+                    resp = await client.post(
+                        f"{settings.llm_base_url.rstrip('/')}/chat/completions",
+                        json={
+                            "model": settings.llm_model_primary,
+                            "temperature": temperature,
+                            "messages": [
+                                {"role": "system", "content": system_prompt},
+                                {"role": "user", "content": user_prompt},
+                            ],
+                        },
+                        headers={
+                            "Authorization": f"Bearer {settings.llm_api_key}",
+                            "Content-Type": "application/json",
+                        },
+                    )
+                    resp.raise_for_status()
+                    data = resp.json()
                     content = data["choices"][0]["message"]["content"]
-                    usage = data.get("usage", {}).get("total_tokens", 250)
+                    usage = data.get("usage", {}).get(
+                        "total_tokens", _count_tokens(system_prompt + user_prompt + content)
+                    )
                     self.total_tokens_consumed += usage
                     if settings.enable_semantic_cache:
                         self.semantic_cache[cache_k] = content
                     return content
+                finally:
+                    if close_after:
+                        await client.aclose()
             except Exception:
                 pass
 
         simulated = self._local_cognitive_synthesis(role, user_prompt)
-        self.total_tokens_consumed += max(64, len(user_prompt.split()) + len(simulated.split()))
+        self.total_tokens_consumed += max(64, _count_tokens(user_prompt) + _count_tokens(simulated))
         if settings.enable_semantic_cache:
             self.semantic_cache[cache_k] = simulated
         return simulated

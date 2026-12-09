@@ -1,5 +1,7 @@
 from __future__ import annotations
+
 from typing import Any, Dict, List, Optional
+
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -9,7 +11,7 @@ from cortex.core.orchestrator import CortexCognitiveOrchestrator
 from cortex.core.schemas import AgentExecutionResponse, MemoryTier
 
 app = FastAPI(
-    title="Cortex v2.0 Enterprise Autonomous Agent API",
+    title="Cortex v2.1 Enterprise Autonomous Agent API",
     description="Multi-Agent Cognitive Architecture with Hierarchical Memory, DAG Planning, Reflexion Critic, and Sandboxed Tool Execution.",
     version=__version__,
 )

@@ -1,17 +1,19 @@
 from __future__ import annotations
+
 import asyncio
+
 import typer
+import uvicorn
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
-import uvicorn
 
 from cortex.config import settings
 from cortex.core.orchestrator import CortexCognitiveOrchestrator
 
 app = typer.Typer(
     name="cortex",
-    help="Cortex v2.0 Enterprise - Autonomous Multi-Agent Cognitive Architecture CLI.",
+    help="Cortex v2.1 Enterprise - Autonomous Multi-Agent Cognitive Architecture CLI.",
     add_completion=False,
 )
 console = Console()
@@ -20,12 +22,19 @@ console = Console()
 @app.command("run")
 def run_objective(
     objective: str = typer.Argument(..., help="Objective or task for the Cortex multi-agent system."),
+    session_id: str = typer.Option(None, "--session", help="Reuse a session id for episodic continuity."),
+    as_json: bool = typer.Option(False, "--json", help="Print the full execution response as JSON instead of rich tables."),
 ) -> None:
     """Execute a complex objective through the Cortex DAG Planner, ReAct Sub-Agents, and Reflexion Critic."""
     orchestrator = CortexCognitiveOrchestrator()
-    console.print(Panel(f"[bold cyan]Objective:[/bold cyan] {objective}", title="Cortex v2.0 Cognitive Engine"))
+    if not as_json:
+        console.print(Panel(f"[bold cyan]Objective:[/bold cyan] {objective}", title="Cortex v2.1 Cognitive Engine"))
 
-    response = asyncio.run(orchestrator.run(objective))
+    response = asyncio.run(orchestrator.run(objective, session_id=session_id))
+
+    if as_json:
+        console.print_json(data=response.model_dump())
+        return
 
     plan_table = Table(title="Execution DAG Plan")
     plan_table.add_column("Node ID", style="cyan")

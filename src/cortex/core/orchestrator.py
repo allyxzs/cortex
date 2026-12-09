@@ -1,7 +1,9 @@
 from __future__ import annotations
+
+import asyncio
 import time
-from uuid import uuid4
 from typing import Dict, List, Optional
+from uuid import uuid4
 
 from cortex.config import settings
 from cortex.core.schemas import (
@@ -72,52 +74,45 @@ class CortexCognitiveOrchestrator:
         )
 
         # Step 3: Topological Execution of DAG Nodes across Specialized Agents
+        # 2.1.0: os nós agora são executados em ondas topológicas (algoritmo de
+        # Kahn): nós independentes rodam em paralelo, limitados por
+        # max_parallel_subagents. Antes o plano era percorrido na ordem da
+        # lista, ignorando as dependências declaradas, e a configuração de
+        # paralelismo nunca era usada.
         completed_outputs: Dict[str, str] = {}
-        for node in plan.nodes:
-            node.status = TaskStatus.IN_PROGRESS
-            dep_context = "\n".join(
-                [f"[{dep_id} Output]: {completed_outputs[dep_id]}" for dep_id in node.dependencies if dep_id in completed_outputs]
-            )
+        known_ids = {n.id for n in plan.nodes}
+        semaphore = asyncio.Semaphore(max(1, settings.max_parallel_subagents))
+        remaining = list(plan.nodes)
+        executed_ids: set[str] = set()
+        step_counter = [step_idx]
+        while remaining:
+            ready = [
+                n
+                for n in remaining
+                if all(d in executed_ids or d not in known_ids for d in n.dependencies)
+            ]
+            if not ready:
+                # Ciclo ou dependência quebrada: executa o próximo nó na ordem
+                # declarada para o plano não travar.
+                ready = [remaining[0]]
 
-            # Execute required tools if applicable
-            tool_summaries: List[str] = []
-            for tool_name in node.required_tools:
-                step_idx += 1
-                args = self._build_tool_arguments(tool_name, objective, node)
-                req = ToolCallRequest(
-                    tool_name=tool_name,
-                    arguments=args,
-                    caller_role=node.assigned_role,
-                )
-                res = await self.tools.execute(req, timeout=float(settings.sandbox_timeout_seconds))
-                traces.append(
-                    CognitiveStepTrace(
-                        step_index=step_idx,
-                        agent_role=node.assigned_role,
-                        thought=f"Executing tool '{tool_name}' for task '{node.title}'.",
-                        action=req,
-                        observation=res,
+            async def _run(node: SubTaskNode) -> str:
+                async with semaphore:
+                    dep_context = "\n".join(
+                        f"[{dep_id} Output]: {completed_outputs[dep_id]}"
+                        for dep_id in node.dependencies
+                        if dep_id in completed_outputs
                     )
-                )
-                tool_summaries.append(f"Tool {tool_name} -> {res.output if res.success else res.error}")
+                    return await self._execute_node(
+                        node, objective, context_str, dep_context, traces, step_counter
+                    )
 
-            # Synthesize node output via role-specific agent prompt
-            node_prompt = (
-                f"Objective: {objective}\n"
-                f"Sub-Task: {node.title} ({node.description})\n"
-                f"Retrieved Context:\n{context_str}\n"
-                f"Upstream Dependencies:\n{dep_context}\n"
-                f"Tool Observations:\n" + "\n".join(tool_summaries)
-            )
-            node_result = await self.llm.complete(
-                role=node.assigned_role,
-                system_prompt=f"You are the Cortex {node.assigned_role.value} specialist agent.",
-                user_prompt=node_prompt,
-            )
-            node.result = node_result
-            node.status = TaskStatus.COMPLETED
-            node.confidence_score = 0.9
-            completed_outputs[node.id] = node_result
+            wave_results = await asyncio.gather(*[_run(n) for n in ready])
+            for node, result in zip(ready, wave_results):
+                completed_outputs[node.id] = result
+                executed_ids.add(node.id)
+            remaining = [n for n in remaining if n.id not in executed_ids]
+        step_idx = step_counter[0]
 
         # Step 4: Consolidate Candidate Final Deliverable
         combined_draft = "\n\n".join(
@@ -181,6 +176,58 @@ class CortexCognitiveOrchestrator:
             total_tokens_used=self.llm.total_tokens_consumed,
             total_latency_ms=total_ms,
         )
+
+    async def _execute_node(
+        self,
+        node: SubTaskNode,
+        objective: str,
+        context_str: str,
+        dep_context: str,
+        traces: List[CognitiveStepTrace],
+        step_counter: List[int],
+    ) -> str:
+        """Executa um nó do DAG: ferramentas do nó + síntese do agente do papel."""
+        node.status = TaskStatus.IN_PROGRESS
+
+        # Execute required tools if applicable
+        tool_summaries: List[str] = []
+        for tool_name in node.required_tools:
+            step_counter[0] += 1
+            args = self._build_tool_arguments(tool_name, objective, node)
+            req = ToolCallRequest(
+                tool_name=tool_name,
+                arguments=args,
+                caller_role=node.assigned_role,
+            )
+            res = await self.tools.execute(req, timeout=float(settings.sandbox_timeout_seconds))
+            traces.append(
+                CognitiveStepTrace(
+                    step_index=step_counter[0],
+                    agent_role=node.assigned_role,
+                    thought=f"Executing tool '{tool_name}' for task '{node.title}'.",
+                    action=req,
+                    observation=res,
+                )
+            )
+            tool_summaries.append(f"Tool {tool_name} -> {res.output if res.success else res.error}")
+
+        # Synthesize node output via role-specific agent prompt
+        node_prompt = (
+            f"Objective: {objective}\n"
+            f"Sub-Task: {node.title} ({node.description})\n"
+            f"Retrieved Context:\n{context_str}\n"
+            f"Upstream Dependencies:\n{dep_context}\n"
+            f"Tool Observations:\n" + "\n".join(tool_summaries)
+        )
+        node_result = await self.llm.complete(
+            role=node.assigned_role,
+            system_prompt=f"You are the Cortex {node.assigned_role.value} specialist agent.",
+            user_prompt=node_prompt,
+        )
+        node.result = node_result
+        node.status = TaskStatus.COMPLETED
+        node.confidence_score = 0.9
+        return node_result
 
     def _build_tool_arguments(self, tool_name: str, objective: str, node: SubTaskNode) -> Dict[str, object]:
         if tool_name == "python_ast_sandbox":

@@ -1,10 +1,11 @@
 from __future__ import annotations
+
 import ast
-import time
-import math
-import json
-import inspect
 import asyncio
+import inspect
+import json
+import math
+import time
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, Dict, List, Optional
 
@@ -135,6 +136,21 @@ class ToolRegistry:
                 if isinstance(node, forbidden_nodes):
                     raise PermissionError(f"Forbidden AST structure detected: {type(node).__name__}")
                 if isinstance(node, ast.Name) and node.id in forbidden_names:
+                    raise PermissionError(f"Identifier '{node.id}' is blocked by Cortex security policy.")
+                # 2.1.0: bloqueia acesso a atributos privados/dunder (ex.: ().__class__
+                # .__bases__[0].__subclasses__()), a via clássica de fuga de sandboxes
+                # Python. Atributos públicos (math.sqrt, json.dumps) continuam liberados.
+                if isinstance(node, ast.Attribute) and node.attr.startswith("_"):
+                    raise PermissionError(
+                        f"Attribute access to '{node.attr}' is blocked by Cortex security policy."
+                    )
+                # Nomes dunder isolados (ex.: __builtins__) também são bloqueados; o
+                # identificador '_' de descarte em loops continua permitido.
+                if (
+                    isinstance(node, ast.Name)
+                    and node.id.startswith("__")
+                    and node.id.endswith("__")
+                ):
                     raise PermissionError(f"Identifier '{node.id}' is blocked by Cortex security policy.")
 
             safe_globals = {
